@@ -118,8 +118,52 @@ app.post('/api/public/login',loginIpThrottle,loginThrottle,safe(async(req,res)=>
 }));
 app.post('/api/logout',(_req,res)=>{res.clearCookie('turin_ti',{path:'/'});res.json({ok:true});});
 app.get('/api/me',auth,(req,res)=>{const {id,name,login,email,company_code,role,is_test,test_expires_at}=req.user;res.json({id,name,login,email,company_code,role,is_test,test_expires_at});});
-const allowed=['image/jpeg','image/png','image/webp','application/pdf'];const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:10*1024*1024,files:5},fileFilter:(req,file,cb)=>cb(null,allowed.includes(file.mimetype))});
-async function saveAttachments(client,files,ticket,user,interaction=null){for(const f of files||[]){if(!allowed.includes(f.mimetype))continue;const magic=f.buffer;const ok=f.mimetype==='application/pdf'?magic.subarray(0,5).toString()==='%PDF-':f.mimetype==='image/png'?magic.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex')):f.mimetype==='image/jpeg'?magic.subarray(0,3).equals(Buffer.from('ffd8ff','hex')):magic.subarray(0,4).toString()==='RIFF'&&magic.subarray(8,12).toString()==='WEBP';if(!ok)throw Object.assign(Error('Arquivo inválido: '+f.originalname),{status:400});await client.query('INSERT INTO anexos(ticket_id,interaction_id,filename,mime,data,uploaded_by) VALUES($1,$2,$3,$4,$5,$6)',[ticket,interaction,path.basename(f.originalname).slice(0,180),f.mimetype,f.buffer,user]);}}
+const allowed=['image/jpeg','image/png','image/webp','application/pdf'];
+const textAttachmentMimes={
+ '.json':{accepted:['application/json','text/json','text/plain','application/octet-stream',''],stored:'application/json'},
+ '.xml':{accepted:['application/xml','text/xml','text/plain','application/octet-stream',''],stored:'application/xml'}
+};
+function attachmentType(file){
+ const ext=path.extname(String(file.originalname||'')).toLowerCase();
+ const rule=textAttachmentMimes[ext];
+ if(rule)return rule.accepted.includes(String(file.mimetype||'').toLowerCase())?rule.stored:null;
+ return allowed.includes(file.mimetype)?file.mimetype:null;
+}
+const upload=multer({
+ storage:multer.memoryStorage(),limits:{fileSize:10*1024*1024,files:5},
+ fileFilter:(req,file,cb)=>{
+  if(!attachmentType(file))return cb(Object.assign(new Error('Formato não permitido: '+file.originalname+'. Utilize JPG, PNG, WEBP, PDF, JSON ou XML.'),{status:400}));
+  cb(null,true);
+ }
+});
+function validateAttachment(file,mime){
+ const magic=file.buffer;
+ if(mime==='application/json'||mime==='application/xml'){
+  let content;
+  try{content=new TextDecoder('utf-8',{fatal:true}).decode(magic).replace(/^\uFEFF/,'').trim();}
+  catch{return false;}
+  if(!content||content.includes('\u0000'))return false;
+  if(mime==='application/json'){
+   try{JSON.parse(content);return true;}catch{return false;}
+  }
+  // Não processamos XML no servidor; bloqueamos DTD/entidades externas e
+  // verificamos que possui estrutura inicial de documento XML.
+  return /^<(?:(?:\?xml\s[^>]*\?>)\s*)?[A-Za-z_][\w:.-]*(?:\s|\/?>)/i.test(content)
+   && !/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(content);
+ }
+ return mime==='application/pdf'?magic.subarray(0,5).toString()==='%PDF-':
+  mime==='image/png'?magic.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex')):
+  mime==='image/jpeg'?magic.subarray(0,3).equals(Buffer.from('ffd8ff','hex')):
+  magic.subarray(0,4).toString()==='RIFF'&&magic.subarray(8,12).toString()==='WEBP';
+}
+async function saveAttachments(client,files,ticket,user,interaction=null){
+ for(const f of files||[]){
+  const mime=attachmentType(f);
+  if(!mime||!validateAttachment(f,mime))throw Object.assign(new Error('Arquivo inválido ou corrompido: '+f.originalname),{status:400});
+  await client.query('INSERT INTO anexos(ticket_id,interaction_id,filename,mime,data,uploaded_by) VALUES($1,$2,$3,$4,$5,$6)',
+   [ticket,interaction,path.basename(f.originalname).slice(0,180),mime,f.buffer,user]);
+ }
+}
 const listSql='SELECT t.id,t.subject,t.category,t.description,t.urgency,t.status,t.company_code,t.assignee_id,t.requester_id,t.created_at,t.updated_at,t.resolved_at,t.resolution_summary,u.name AS requester_name,a.name AS assignee_name FROM chamados t JOIN usuarios u ON u.id=t.requester_id LEFT JOIN usuarios a ON a.id=t.assignee_id';
 app.get('/api/tickets',auth,safe(async(req,res)=>{
  const analyst=req.user.role!=='COLABORADOR';
