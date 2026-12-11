@@ -280,6 +280,9 @@ app.post('/api/tickets/:id/interaction',auth,ticketAccess,upload.array('files',5
   const lock=await client.query('SELECT status,requester_id,assignee_id FROM chamados WHERE id=$1 FOR UPDATE',[req.ticket.id]);
   if(!lock.rowCount)throw Object.assign(new Error('Chamado não encontrado'),{status:404});
   const t=lock.rows[0];oldStatus=t.status;nextStatus=oldStatus;
+  // O primeiro analista/administrador que escreve assume o chamado não atribuído.
+  // O bloqueio da linha garante que dois membros não se atribuam simultaneamente.
+  const autoAssignee=isStaff&&t.assignee_id===null?req.user.id:null;
   if(['CANCELADO','RESOLVIDO'].includes(oldStatus))throw Object.assign(new Error('Chamado encerrado'),{status:409});
   if(!isStaff&&String(t.requester_id)!==String(req.user.id))throw Object.assign(new Error('Sem acesso'),{status:403});
   if(visibility==='SOLICITANTE'){
@@ -296,9 +299,16 @@ app.post('/api/tickets/:id/interaction',auth,ticketAccess,upload.array('files',5
   }
   const q=await client.query("INSERT INTO interacoes(ticket_id,author_id,kind,body,visibility) VALUES($1,$2,'MENSAGEM',$3,$4) RETURNING id",[req.ticket.id,req.user.id,body,visibility]);
   await saveAttachments(client,req.files,req.ticket.id,req.user.id,q.rows[0].id);
-  if(nextStatus!==oldStatus){
-   await client.query("UPDATE chamados SET status=$1,updated_at=now(),waiting_since=CASE WHEN $1='AGUARDANDO_USUARIO' THEN now() ELSE NULL END,waiting_cycle=CASE WHEN $1='AGUARDANDO_USUARIO' THEN waiting_cycle+1 ELSE waiting_cycle END WHERE id=$2",[nextStatus,req.ticket.id]);
-   await client.query("INSERT INTO interacoes(ticket_id,author_id,kind,body,visibility) VALUES($1,$2,'ALTERACAO',$3,'SOLICITANTE')",[req.ticket.id,req.user.id,'Alteração automática: '+statusTitle(oldStatus)+' → '+statusTitle(nextStatus)+'. Motivo: '+reason+'.']);
+  if(nextStatus!==oldStatus||autoAssignee!==null){
+   await client.query("UPDATE chamados SET status=$1,assignee_id=COALESCE(assignee_id,$3),updated_at=now(),waiting_since=CASE WHEN $1='AGUARDANDO_USUARIO' AND $4<>'AGUARDANDO_USUARIO' THEN now() WHEN $1<>'AGUARDANDO_USUARIO' THEN NULL ELSE waiting_since END,waiting_cycle=CASE WHEN $1='AGUARDANDO_USUARIO' AND $4<>'AGUARDANDO_USUARIO' THEN waiting_cycle+1 ELSE waiting_cycle END WHERE id=$2",[nextStatus,req.ticket.id,autoAssignee,oldStatus]);
+   if(autoAssignee!==null){
+    await client.query("INSERT INTO interacoes(ticket_id,author_id,kind,body,visibility) VALUES($1,$2,'ALTERACAO',$3,$4)",
+     [req.ticket.id,req.user.id,'Responsável principal definido automaticamente na primeira mensagem: '+req.user.name+'.',visibility]);
+   }
+   if(nextStatus!==oldStatus){
+    await client.query("INSERT INTO interacoes(ticket_id,author_id,kind,body,visibility) VALUES($1,$2,'ALTERACAO',$3,'SOLICITANTE')",
+     [req.ticket.id,req.user.id,'Alteração automática: '+statusTitle(oldStatus)+' → '+statusTitle(nextStatus)+'. Motivo: '+reason+'.']);
+   }
   }else await client.query('UPDATE chamados SET updated_at=now() WHERE id=$1',[req.ticket.id]);
   await client.query('COMMIT');
  }catch(e){await client.query('ROLLBACK');if(e.status)return res.status(e.status).json({erro:e.message});throw e;}finally{client.release();}
