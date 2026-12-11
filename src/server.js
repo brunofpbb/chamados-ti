@@ -343,12 +343,18 @@ app.patch('/api/tickets/:id',auth,ticketAccess,safe(async(req,res)=>{
     throw Object.assign(new Error('Apenas administradores podem atribuir ou trocar o responsável de outro analista. Você só pode assumir chamados sem responsável.'),{status:403});
    }
   }
-  const actualAssignee=isManager?requestedAssignee:current.assignee_id;
+  // O primeiro membro da TI que efetivamente altera a situação assume o chamado,
+  // desde que ninguém tenha sido designado. Nunca sobrescrever um responsável.
+  const firstStaffAction=isManager&&current.assignee_id===null&&
+   requestedAssignee===null&&requestedStatus!==oldStatus&&requestedStatus!=='CANCELADO';
+  const actualAssignee=firstStaffAction?req.user.id:(isManager?requestedAssignee:current.assignee_id);
   if(isManager&&actualAssignee!==null&&String(actualAssignee)!==String(current.assignee_id??'')){
    const eligible=await client.query("SELECT id FROM usuarios WHERE id=$1 AND role IN ('ANALISTA','ADMIN') AND enabled=true AND (is_test=false OR test_expires_at>now())",[actualAssignee]);
    if(!eligible.rowCount)throw Object.assign(new Error('O responsável selecionado não está ativo ou não possui perfil de analista/administrador. Selecione outro usuário.'),{status:400});
   }
   if(requestedStatus==='RESOLVIDO'&&!resolutionSummary)throw Object.assign(new Error('Descreva a solução aplicada antes de resolver o chamado.'),{status:400});
+  if(requestedStatus==='RESOLVIDO'&&actualAssignee===null)
+   throw Object.assign(new Error('É necessário definir um responsável principal antes de resolver o chamado.'),{status:400});
   nextStatus=requestedStatus;
   // Atribuir um chamado aberto assume o atendimento, sem sobrescrever outro status escolhido.
   const automaticallyAssumed=isManager&&oldStatus==='ABERTO'&&requestedStatus==='ABERTO'&&actualAssignee!==null&&String(actualAssignee)!==String(current.assignee_id);
@@ -362,9 +368,11 @@ app.patch('/api/tickets/:id',auth,ticketAccess,safe(async(req,res)=>{
    const newAssigneeName=actualAssignee===null?'Não atribuído':nameById.get(String(actualAssignee))||'Usuário indisponível';
    const statusText=statusTitle(oldStatus)+' → '+statusTitle(nextStatus);
    const changedAssignee=String(current.assignee_id??'')!==String(actualAssignee??'');
-   const message=automaticallyAssumed?
-    'Alteração automática: '+statusText+'. Motivo: chamado atribuído a '+newAssigneeName+'.':
-    'Alteração de atendimento: '+statusText+(changedAssignee?'; responsável: '+oldAssigneeName+' → '+newAssigneeName:'')+'.';
+   const message=firstStaffAction?
+    'Responsável principal assumido automaticamente por '+newAssigneeName+' na primeira alteração de situação. Situação: '+statusText+'.':
+    automaticallyAssumed?
+     'Alteração automática: '+statusText+'. Motivo: chamado atribuído a '+newAssigneeName+'.':
+     'Alteração de atendimento: '+statusText+(changedAssignee?'; responsável: '+oldAssigneeName+' → '+newAssigneeName:'')+'.';
    await client.query("INSERT INTO interacoes(ticket_id,author_id,kind,body) VALUES($1,$2,'ALTERACAO',$3)",[t.id,req.user.id,message]);
   }
   await client.query('COMMIT');
